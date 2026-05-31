@@ -39,11 +39,11 @@ PAYMENT_FORMAT_LABELS = [
 ]
 
 
-def build_demo_scenario():
+def build_demo_scenario(csv_filename="demo_subset_medium_hi_2.csv"):
     """
-    Load the real Medium_HI demo subset CSV (structure-preserved subgraph).
+    Load the real Medium_HI demo subset CSV (structure-preserved subgraph) or a custom CSV.
     """
-    csv_path = os.path.join(os.path.dirname(__file__), "demo_subset_medium_hi.csv")
+    csv_path = os.path.join(os.path.dirname(__file__), csv_filename)
 
     transactions = []
     max_node_id = 0

@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, FC } from 'react';
+import { useState, useEffect, useRef, useCallback, FC, Fragment } from 'react';
 import ForceGraph2D from 'react-force-graph-2d';
 import { Play, Shield, Activity, RefreshCw, Layers, BarChart3, TrendingUp, CheckCircle, XCircle, AlertCircle, ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import './index.css';
@@ -10,18 +10,20 @@ interface TxRow {
   tx_id: string; sender: string; receiver: string; amount: number;
   tx_type: string; risk_score: number; currency: string; payment_format: string;
   timestamp: number; status: string; case_id?: string; isNew?: boolean;
+  reasons?: string[];
+  is_fraud_gt?: boolean;
 }
 
 const API = 'http://localhost:8000';
 const WS_URL = 'ws://localhost:8000/ws/inference';
-const NODE_COLORS: Record<string, string> = { STABLE: '#4a4a5a', SUSPICIOUS: '#9a7030', CRITICAL: '#8a3030', CONFIRMED_FRAUD: '#c44040' };
+const NODE_COLORS: Record<string, string> = { STABLE: '#6b7280', SUSPICIOUS: '#f59e0b', CRITICAL: '#ef4444', CONFIRMED_FRAUD: '#dc2626' };
 
 function riskClass(r: number) { if (r >= 70) return 'critical'; if (r >= 50) return 'high'; if (r >= 30) return 'medium'; return 'low'; }
 function fmtAmount(n: number) { return '$' + n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
 
 const TypeBadge: FC<{ type: string }> = ({ type }) => {
-  const cls = type === 'Circular' ? 'circular' : type === 'Layering' ? 'layering' : type === 'Structuring' ? 'structuring' : 'normal';
-  const icon = type === 'Circular' ? <RefreshCw size={9} /> : type === 'Layering' ? <Layers size={9} /> : type === 'Structuring' ? <BarChart3 size={9} /> : <TrendingUp size={9} />;
+  const cls = type === 'Circular' ? 'circular' : type === 'Layering' ? 'layering' : type === 'Structuring' ? 'structuring' : type === 'Dispersion' ? 'circular' : type === 'Gathering' ? 'circular' : 'normal';
+  const icon = type === 'Circular' || type === 'Dispersion' || type === 'Gathering' ? <RefreshCw size={9} /> : type === 'Layering' ? <Layers size={9} /> : type === 'Structuring' ? <BarChart3 size={9} /> : <TrendingUp size={9} />;
   return <span className={`badge-type ${cls}`}>{icon}{type}</span>;
 };
 
@@ -36,7 +38,7 @@ const RiskCell: FC<{ score: number }> = ({ score }) => {
   return (
     <div className="risk-cell">
       <div className="risk-bar-track"><div className={`risk-bar-fill ${cls}`} style={{ width: `${score}%` }} /></div>
-      <span className={`risk-text ${cls}`}>{score > 0 ? `${score.toFixed(1)}%` : '—'}</span>
+      <span className={`risk-text ${cls}`}>{score > 0 ? `${score.toFixed(1)}%` : 'â€”'}</span>
     </div>
   );
 };
@@ -55,6 +57,9 @@ export default function App() {
   const [progress, setProgress] = useState({ processed: 0, total: 0 });
   const [alertCount, setAlertCount] = useState(0);
   const [patternCount, setPatternCount] = useState(0);
+  const [metrics, setMetrics] = useState({ caught: 0, missed: 0, fp: 0 });
+  const [threshold, setThreshold] = useState(0.35);
+  const [focusedCase, setFocusedCase] = useState<{sender:string;receiver:string;tx_id:string;cycle_path?:string[];cycle_edges?:string[]}|null>(null);
 
   const [sortCol, setSortCol] = useState<string>('');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -65,6 +70,21 @@ export default function App() {
   const [dimensions, setDimensions] = useState({ width: 600, height: 400 });
   const tableBodyRef = useRef<HTMLTableSectionElement>(null);
   const seenPatterns = useRef<Set<string>>(new Set());
+
+  // Zoom graph to focused case nodes
+  useEffect(() => {
+    if (!focusedCase || !graphRef.current) return;
+    const sn = graphData.nodes.find(n => n.id === focusedCase.sender);
+    const rn = graphData.nodes.find(n => n.id === focusedCase.receiver);
+    if (sn?.x != null && rn?.x != null) {
+      const cx = (sn.x + rn.x) / 2, cy = ((sn.y||0) + (rn.y||0)) / 2;
+      graphRef.current.centerAt(cx, cy, 600);
+      graphRef.current.zoom(4, 600);
+    } else if (sn?.x != null) {
+      graphRef.current.centerAt(sn.x, sn.y, 600);
+      graphRef.current.zoom(4, 600);
+    }
+  }, [focusedCase]);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -84,15 +104,21 @@ export default function App() {
     if (isRunning) return;
     setIsRunning(true); setTransactions([]); setCases([]); setSelectedTx(null);
     setAlertCount(0); setPatternCount(0); seenPatterns.current.clear();
+    setMetrics({ caught: 0, missed: 0, fp: 0 });
     setProgress({ processed: 0, total: 0 });
-    const ws = new WebSocket(WS_URL);
+    const ws = new WebSocket(`${WS_URL}?threshold=${threshold}`);
     ws.onmessage = (event) => {
       const msg = JSON.parse(event.data);
       if (msg.type === 'inference_start') { setProgress({ processed: 0, total: msg.data.total }); }
       else if (msg.type === 'alert' || msg.type === 'transaction') {
         const d = msg.data;
         const isAlert = msg.type === 'alert';
-        const row: TxRow = { tx_id: d.tx_id, sender: d.sender, receiver: d.receiver, amount: d.amount || 0, tx_type: d.tx_type || 'Normal', risk_score: d.risk_score || 0, currency: d.currency || 'USD', payment_format: d.payment_format || 'Wire', timestamp: d.timestamp || 0, status: isAlert ? 'SUSPICIOUS' : 'NORMAL', case_id: d.case_id, isNew: true };
+        const row: TxRow = { tx_id: d.tx_id, sender: d.sender, receiver: d.receiver, amount: d.amount || 0, tx_type: d.tx_type || 'Normal', risk_score: d.risk_score || 0, currency: d.currency || 'USD', payment_format: d.payment_format || 'Wire', timestamp: d.timestamp || 0, status: isAlert ? 'SUSPICIOUS' : 'NORMAL', case_id: d.case_id, isNew: true, reasons: d.reasons || [], is_fraud_gt: d.is_fraud_gt };
+        
+        if (isAlert && d.is_fraud_gt) { setMetrics(m => ({ ...m, caught: m.caught + 1 })); }
+        if (!isAlert && d.is_fraud_gt) { setMetrics(m => ({ ...m, missed: m.missed + 1 })); }
+        if (isAlert && !d.is_fraud_gt) { setMetrics(m => ({ ...m, fp: m.fp + 1 })); }
+
         if (isAlert) {
           setAlertCount(p => p + 1);
           if (!seenPatterns.current.has(d.tx_type) && d.tx_type !== 'Normal') { seenPatterns.current.add(d.tx_type); setPatternCount(p => p + 1); }
@@ -123,14 +149,57 @@ export default function App() {
     setTransactions(prev => prev.map(t => t.case_id === caseId ? { ...t, status: decision === 'APPROVED' ? 'APPROVED' : decision === 'REJECTED' ? 'REJECTED' : 'ESCALATED' } : t));
   };
 
+  const focusedCaseRef = useRef(focusedCase);
+  focusedCaseRef.current = focusedCase;
+
   const nodeCanvasObject = useCallback((node: any, ctx: CanvasRenderingContext2D, globalScale: number) => {
     if (typeof node.x !== 'number' || typeof node.y !== 'number') return;
+    const fc = focusedCaseRef.current;
     const size = Math.max(3, Math.min(8, Math.sqrt(node.degree || 1) * 1.5 + 2));
     const color = NODE_COLORS[node.status] || NODE_COLORS.STABLE;
-    if (node.is_fraud) { const g = ctx.createRadialGradient(node.x, node.y, size, node.x, node.y, size * 3); g.addColorStop(0, color + '50'); g.addColorStop(1, color + '00'); ctx.beginPath(); ctx.arc(node.x, node.y, size * 3, 0, 2 * Math.PI); ctx.fillStyle = g; ctx.fill(); }
-    ctx.beginPath(); ctx.arc(node.x, node.y, size, 0, 2 * Math.PI); ctx.fillStyle = color; ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.15)'; ctx.lineWidth = 0.5; ctx.stroke();
-    if (globalScale > 2 || (node.is_fraud && globalScale > 1.2)) { ctx.font = `${node.is_fraud ? '600' : '400'} ${Math.max(10 / globalScale, 3)}px Inter`; ctx.textAlign = 'center'; ctx.textBaseline = 'top'; ctx.fillStyle = node.is_fraud ? '#ecedee' : '#565868'; ctx.fillText(node.id, node.x, node.y + size + 2); }
+
+    const isFocusDirect = fc && (node.id === fc.sender || node.id === fc.receiver);
+    const isCycleNode = fc?.cycle_path && fc.cycle_path.includes(node.id);
+    const isDimmed = fc && !isFocusDirect && !isCycleNode;
+
+    if (isCycleNode) {
+      // Pulsing red ring for cycle nodes
+      const t = Date.now() / 800;
+      const pulse = size + 4 + Math.sin(t + (node.x||0)) * 2;
+      const g = ctx.createRadialGradient(node.x, node.y, size, node.x, node.y, pulse);
+      g.addColorStop(0, 'rgba(196,64,64,0.4)'); g.addColorStop(1, 'rgba(196,64,64,0)');
+      ctx.beginPath(); ctx.arc(node.x, node.y, pulse, 0, 2 * Math.PI); ctx.fillStyle = g; ctx.fill();
+      ctx.beginPath(); ctx.arc(node.x, node.y, size + 1, 0, 2 * Math.PI);
+      ctx.fillStyle = '#8a3030'; ctx.fill();
+      ctx.strokeStyle = `rgba(196,64,64,${0.7 + Math.sin(t) * 0.3})`; ctx.lineWidth = 2; ctx.stroke();
+    } else if (isFocusDirect) {
+      // Bright blue ring for sender/receiver
+      const g = ctx.createRadialGradient(node.x, node.y, size, node.x, node.y, size * 3);
+      g.addColorStop(0, 'rgba(74,128,240,0.35)'); g.addColorStop(1, 'rgba(74,128,240,0)');
+      ctx.beginPath(); ctx.arc(node.x, node.y, size * 3, 0, 2 * Math.PI); ctx.fillStyle = g; ctx.fill();
+      ctx.beginPath(); ctx.arc(node.x, node.y, size + 1, 0, 2 * Math.PI);
+      ctx.fillStyle = '#2a3a6a'; ctx.fill();
+      ctx.strokeStyle = '#4a80f0'; ctx.lineWidth = 2; ctx.stroke();
+    } else {
+      // Normal node (dimmed if a case is focused)
+      if (!isDimmed && node.is_fraud) {
+        const g = ctx.createRadialGradient(node.x, node.y, size, node.x, node.y, size * 3);
+        g.addColorStop(0, color + '50'); g.addColorStop(1, color + '00');
+        ctx.beginPath(); ctx.arc(node.x, node.y, size * 3, 0, 2 * Math.PI); ctx.fillStyle = g; ctx.fill();
+      }
+      ctx.beginPath(); ctx.arc(node.x, node.y, size, 0, 2 * Math.PI);
+      ctx.fillStyle = isDimmed ? 'rgba(60,60,70,0.3)' : color; ctx.fill();
+      ctx.strokeStyle = isDimmed ? 'rgba(255,255,255,0.05)' : 'rgba(255,255,255,0.3)'; ctx.lineWidth = 0.5; ctx.stroke();
+    }
+
+    // Labels
+    const showLabel = isFocusDirect || isCycleNode || globalScale > 2 || (node.is_fraud && globalScale > 1.2);
+    if (showLabel) {
+      ctx.font = `${(isFocusDirect || isCycleNode) ? '600' : '400'} ${Math.max(10 / globalScale, 3)}px 'IBM Plex Sans'`;
+      ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      ctx.fillStyle = isCycleNode ? '#ef4444' : isFocusDirect ? '#60a5fa' : isDimmed ? 'rgba(156,163,175,0.3)' : '#9ca3af';
+      ctx.fillText(node.id, node.x, node.y + size + 2);
+    }
   }, []);
 
   const handleSort = (col: string) => { if (sortCol === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortCol(col); setSortDir('desc'); } };
@@ -150,7 +219,7 @@ export default function App() {
 
   const SortIcon = ({ col }: { col: string }) => (
     <span className={`sort-icon ${sortCol === col ? 'sorted' : ''}`}>
-      {sortCol === col ? (sortDir === 'asc' ? '↑' : '↓') : '↕'}
+      {sortCol === col ? (sortDir === 'asc' ? 'â†‘' : 'â†“') : 'â†•'}
     </span>
   );
 
@@ -162,7 +231,7 @@ export default function App() {
           <div className="header-logo"><Shield size={16} color="#fff" /></div>
           <div>
             <div className="header-title">FCCI <span>TGNN</span></div>
-            <div className="header-subtitle">Real-Time AML Detection · Neo4j Aura</div>
+            <div className="header-subtitle">Real-Time AML Detection Â· Neo4j Aura</div>
           </div>
         </div>
         <nav className="header-nav">
@@ -173,10 +242,10 @@ export default function App() {
         </nav>
         <div className="header-right">
           <div className={`status-chip ${isRunning ? 'running' : ''}`}>
-            {isRunning ? <><span className="status-dot-live" />LIVE</> : isDone ? '✓ Complete' : '● Idle'}
+            {isRunning ? <><span className="status-dot-live" />LIVE</> : isDone ? 'âœ“ Complete' : 'â— Idle'}
           </div>
           <button className={`btn-start ${!isLoaded || isRunning ? '' : 'ready'}`} onClick={runDemo} disabled={!isLoaded || isRunning}>
-            {isRunning ? <><Activity size={13} />Running…</> : <><Play size={13} fill="currentColor" />Start Demo</>}
+            {isRunning ? <><Activity size={13} />Runningâ€¦</> : <><Play size={13} fill="currentColor" />Start Demo</>}
           </button>
         </div>
       </header>
@@ -192,7 +261,7 @@ export default function App() {
           <Activity size={14} className="stat-icon" />
           <div className="stat-body">
             <div className="stat-label">Processed</div>
-            <div className="stat-value">{progress.processed || 0}<span className="frac"> / {progress.total || '—'}</span></div>
+            <div className="stat-value">{progress.processed || 0}</div>
           </div>
         </div>
         <div className="stat-card">
@@ -216,13 +285,36 @@ export default function App() {
             <div className={`stat-value ${cases.length > 0 ? 'v-amber' : ''}`}>{cases.length}</div>
           </div>
         </div>
+        <div className="stat-card" style={{ border: '1px dashed var(--accent)', background: 'rgba(99, 102, 241, 0.05)', minWidth: 200 }}>
+          <div className="stat-body" style={{ flex: 1 }}>
+            <div className="stat-label" style={{ color: 'var(--accent)' }}>Dev Tracker (Ground Truth)</div>
+            <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 11, fontWeight: 500 }}>
+              <div><span style={{ color: 'var(--text-muted)' }}>Caught:</span> <span style={{ color: '#10b981' }}>{metrics.caught}</span></div>
+              <div><span style={{ color: 'var(--text-muted)' }}>Missed:</span> <span style={{ color: '#ef4444' }}>{metrics.missed}</span></div>
+              <div><span style={{ color: 'var(--text-muted)' }}>FP:</span> <span style={{ color: '#f59e0b' }}>{metrics.fp}</span></div>
+            </div>
+          </div>
+        </div>
       </div>
 
-      {/* Body */}
-      {activeTab === 'dashboard' ? (
-        <div className="main-content">
-          {/* Left: Table */}
-          <div className="table-panel">
+      {/* Dev Controls - Isolated */}
+      <div style={{ position: 'fixed', bottom: 20, right: 20, background: '#1e1e2d', border: '1px dashed var(--accent)', padding: 16, borderRadius: 8, zIndex: 999, display: 'flex', flexDirection: 'column', gap: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.5)' }}>
+        <div style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>ðŸ›  Dev Controls</div>
+        <div>
+          <div style={{ fontSize: 11, color: '#a0a0b0', marginBottom: 4 }}>GNN Threshold: {threshold.toFixed(2)}</div>
+          <input type="range" min="0.10" max="0.90" step="0.01" value={threshold} onChange={e => setThreshold(parseFloat(e.target.value))} style={{ width: 150 }} />
+        </div>
+        <button onClick={runDemo} disabled={!isLoaded || isRunning} style={{ background: 'var(--accent)', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: 4, cursor: isRunning ? 'not-allowed' : 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+          <RefreshCw size={12} style={{ marginRight: 6 }} /> {isRunning ? 'Running...' : 'Restart Demo'}
+        </button>
+      </div>
+
+      {/* Body â€” unified 60/40 layout */}
+      <div className="main-content">
+        {/* Left Panel: swaps content based on active tab */}
+        <div className="table-panel">
+          {activeTab === 'dashboard' ? (
+            <>
             <div className="table-toolbar">
               <div className="filter-tabs">
                 <button className={`filter-tab ${tableFilter === 'all' ? 'active' : ''}`} onClick={() => setTableFilter('all')}>All <span className="count">{transactions.length}</span></button>
@@ -230,7 +322,7 @@ export default function App() {
               </div>
               <div className="search-box">
                 <Search size={12} />
-                <input placeholder="Search ID, entity, type…" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
+                <input placeholder="Search ID, entity, typeâ€¦" value={searchQuery} onChange={e => setSearchQuery(e.target.value)} />
                 {searchQuery && <button style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)', display: 'flex' }} onClick={() => setSearchQuery('')}><X size={12} /></button>}
               </div>
             </div>
@@ -238,7 +330,7 @@ export default function App() {
               {filteredTx.length === 0 ? (
                 <div className="empty-state">
                   <Shield size={32} color="var(--text-muted)" />
-                  <p>{isLoaded ? 'Click "Start Demo" to begin inference' : 'Loading scenario…'}</p>
+                  <p>{isLoaded ? 'Click "Start Demo" to begin inference' : 'Loading scenarioâ€¦'}</p>
                 </div>
               ) : (
                 <table className="data-table">
@@ -275,98 +367,156 @@ export default function App() {
                 </table>
               )}
             </div>
-          </div>
+            </>
+          ) : (
+            /* Cases Tab â€” left panel shows alerts list */
+            <div className="table-container">
+              {cases.length === 0 ? (
+                <div className="empty-cases"><Shield size={28} color="var(--text-muted)" /><p>No pending cases. Run the demo to generate alerts.</p></div>
+              ) : (
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th style={{ width: 36, textAlign: 'center' }}>#</th>
+                      <th style={{ width: 90 }}>TX ID</th>
+                      <th>Sender</th>
+                      <th>Receiver</th>
+                      <th className="align-right">Amount</th>
+                      <th style={{ width: 110 }}>Type</th>
+                      <th className="align-right" style={{ width: 100 }}>Risk Score</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {cases.map((c: any, idx: number) => {
+                      const isSelected = selectedTx?.case_id === c.case_id;
+                      return (
+                        <tr
+                          key={c.case_id}
+                          className={isSelected ? 'selected' : ''}
+                          onClick={() => {
+                            if (isSelected) {
+                              setFocusedCase(null);
+                              setSelectedTx(null);
+                            } else {
+                              setFocusedCase({ sender: c.sender, receiver: c.receiver, tx_id: c.tx_id, cycle_path: c.cycle_path || [], cycle_edges: c.cycle_edges || [] });
+                              setSelectedTx({ ...c, status: 'SUSPICIOUS' });
+                            }
+                          }}
+                        >
+                          <td style={{ textAlign: 'center', color: 'var(--text-muted)', fontSize: 11, fontFamily: 'IBM Plex Mono' }}>{idx + 1}</td>
+                          <td className="mono" style={{ color: 'var(--accent)' }}>{c.tx_id}</td>
+                          <td>{c.sender}</td>
+                          <td className="dim">{c.receiver}</td>
+                          <td className="align-right mono">{fmtAmount(c.amount)}</td>
+                          <td><TypeBadge type={c.tx_type} /></td>
+                          <td className="align-right"><RiskCell score={c.risk_score} /></td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+        </div>
 
-          {/* Right: Graph + Case Review */}
-          <div className="graph-panel">
-            <div className="panel-header">
-              <span className="panel-title">Transaction Graph</span>
+        {/* Right: Graph + Case Review â€” always visible */}
+        <div className="graph-panel">
+          <div className="panel-header">
+            <span className="panel-title">
+              Transaction Graph
+              {focusedCase && <span style={{ color: 'var(--accent)', marginLeft: 8, fontSize: 10, fontWeight: 400 }}>Focused: {focusedCase.tx_id}</span>}
+            </span>
+            <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              {focusedCase && (
+                <button className="panel-toggle" onClick={() => { setFocusedCase(null); setSelectedTx(null); graphRef.current?.zoomToFit(600, 60); }} style={{ fontSize: 10, padding: '2px 8px' }}>
+                  Clear Focus
+                </button>
+              )}
               <button className="panel-toggle" onClick={() => setGraphCollapsed(c => !c)}>
                 {graphCollapsed ? <ChevronDown size={14} /> : <ChevronUp size={14} />}
               </button>
             </div>
-            <div ref={containerRef} className={`graph-container ${graphCollapsed ? 'collapsed' : ''}`}>
-              {isLoaded && !graphCollapsed && (
-                <ForceGraph2D ref={graphRef as any} graphData={graphData} width={dimensions.width} height={dimensions.height} backgroundColor="transparent" nodeId="id" nodeCanvasObject={nodeCanvasObject} linkColor={(l: any) => l.is_alert ? 'rgba(196,64,64,0.65)' : 'rgba(255,255,255,0.1)'} linkWidth={(l: any) => l.is_alert ? 1.5 : 0.8} linkDirectionalParticles={(l: any) => l.is_alert ? 2 : 0} linkDirectionalParticleWidth={2} linkDirectionalParticleSpeed={0.004} linkDirectionalParticleColor={() => '#c44040'} d3VelocityDecay={0.8} d3AlphaDecay={0.05} />
-              )}
-            </div>
+          </div>
+          <div ref={containerRef} className={`graph-container ${graphCollapsed ? 'collapsed' : ''}`}>
+            {isLoaded && !graphCollapsed && (
+              <ForceGraph2D
+                ref={graphRef as any} graphData={graphData} width={dimensions.width} height={dimensions.height}
+                backgroundColor="transparent" nodeId="id" nodeCanvasObject={nodeCanvasObject}
+                linkColor={(l: any) => {
+                  const fc = focusedCase;
+                  if (fc) {
+                    const ceSet = new Set(fc.cycle_edges || []);
+                    if (ceSet.has(l.tx_id)) return 'rgba(239,68,68,0.9)'; // Brighter red
+                    if (l.tx_id === fc.tx_id) return 'rgba(96,165,250,0.9)'; // Brighter blue
+                    return 'rgba(255,255,255,0.04)';
+                  }
+                  return l.is_alert ? 'rgba(239,68,68,0.75)' : 'rgba(255,255,255,0.2)';
+                }}
+                linkWidth={(l: any) => {
+                  const fc = focusedCase;
+                  if (fc) {
+                    const ceSet = new Set(fc.cycle_edges || []);
+                    if (ceSet.has(l.tx_id)) return 2.5;
+                    if (l.tx_id === fc.tx_id) return 2;
+                    return 0.3;
+                  }
+                  return l.is_alert ? 1.5 : 1.2;
+                }}
+                linkDirectionalParticles={(l: any) => {
+                  const fc = focusedCase;
+                  if (fc) {
+                    const ceSet = new Set(fc.cycle_edges || []);
+                    if (ceSet.has(l.tx_id)) return 3;
+                    if (l.tx_id === fc.tx_id) return 2;
+                    return 0;
+                  }
+                  return l.is_alert ? 2 : 0;
+                }}
+                linkDirectionalParticleWidth={2} linkDirectionalParticleSpeed={0.004} linkDirectionalParticleColor={() => '#c44040'}
+                d3VelocityDecay={0.8} d3AlphaDecay={0.05}
+              />
+            )}
+          </div>
 
-            {/* Case Review */}
-            {selectedTx && (
-              <div className="case-review">
-                <div className="case-review-header">
-                  <div>
-                    <div className="case-review-title">{selectedTx.tx_id}</div>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                    <span className="case-review-badge"><TypeBadge type={selectedTx.tx_type} /></span>
-                    <button className="close-btn" onClick={() => setSelectedTx(null)}><X size={14} /></button>
-                  </div>
+          {/* Case Review panel */}
+          {selectedTx && (
+            <div className="case-review">
+              <div className="case-review-header">
+                <div><div className="case-review-title">{selectedTx.tx_id}</div></div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="case-review-badge"><TypeBadge type={selectedTx.tx_type} /></span>
+                  <button className="close-btn" onClick={() => { setSelectedTx(null); setFocusedCase(null); graphRef.current?.zoomToFit(600, 60); }}><X size={14} /></button>
                 </div>
-                <div className="case-details">
-                  <div className="detail-item"><div className="detail-label">Sender</div><div className="detail-value">{selectedTx.sender}</div></div>
-                  <div className="detail-item"><div className="detail-label">Receiver</div><div className="detail-value">{selectedTx.receiver}</div></div>
-                  <div className="detail-item"><div className="detail-label">Amount</div><div className="detail-value mono">{fmtAmount(selectedTx.amount)}</div></div>
-                  <div className="detail-item"><div className="detail-label">Currency</div><div className="detail-value mono">{selectedTx.currency}</div></div>
-                  <div className="detail-item"><div className="detail-label">Format</div><div className="detail-value">{selectedTx.payment_format}</div></div>
-                  <div className="detail-item"><div className="detail-label">TGNN Risk</div><div className="detail-value risk-highlight">{selectedTx.risk_score.toFixed(1)}%</div></div>
-                </div>
-                {selectedTx.case_id && (
-                  <div className="case-actions">
-                    <button className="action-btn action-reject" onClick={() => handleReview(selectedTx.case_id!, 'REJECTED')}><XCircle size={12} />Confirm Fraud</button>
-                    <button className="action-btn action-approve" onClick={() => handleReview(selectedTx.case_id!, 'APPROVED')}><CheckCircle size={12} />False Positive</button>
-                    <button className="action-btn action-escalate" onClick={() => handleReview(selectedTx.case_id!, 'ESCALATED')}><AlertCircle size={12} />Escalate</button>
+              </div>
+              <div className="case-details">
+                <div className="detail-item"><div className="detail-label">Sender</div><div className="detail-value">{selectedTx.sender}</div></div>
+                <div className="detail-item"><div className="detail-label">Receiver</div><div className="detail-value">{selectedTx.receiver}</div></div>
+                <div className="detail-item"><div className="detail-label">Amount</div><div className="detail-value mono">{fmtAmount(selectedTx.amount)}</div></div>
+                <div className="detail-item"><div className="detail-label">Currency</div><div className="detail-value mono">{selectedTx.currency}</div></div>
+                <div className="detail-item"><div className="detail-label">Format</div><div className="detail-value">{selectedTx.payment_format}</div></div>
+                <div className="detail-item"><div className="detail-label">TGNN Risk</div><div className="detail-value risk-highlight">{selectedTx.risk_score.toFixed(1)}%</div></div>
+                {selectedTx.reasons && selectedTx.reasons.length > 0 && (
+                  <div className="detail-item" style={{ flexDirection: 'column', alignItems: 'flex-start', marginTop: 12 }}>
+                    <div className="detail-label" style={{ marginBottom: 4 }}>Detection Reasons</div>
+                    <ul style={{ margin: 0, paddingLeft: 16, fontSize: 11, color: 'var(--text-muted)' }}>
+                      {selectedTx.reasons.map((r, i) => <li key={i} style={{ marginBottom: 2 }}>{r}</li>)}
+                    </ul>
                   </div>
                 )}
               </div>
-            )}
-          </div>
+              {selectedTx.case_id && (
+                <div className="case-actions">
+                  <button className="action-btn action-reject" onClick={() => handleReview(selectedTx.case_id!, 'REJECTED')}><XCircle size={12} />Confirm Fraud</button>
+                  <button className="action-btn action-approve" onClick={() => handleReview(selectedTx.case_id!, 'APPROVED')}><CheckCircle size={12} />False Positive</button>
+                  <button className="action-btn action-escalate" onClick={() => handleReview(selectedTx.case_id!, 'ESCALATED')}><AlertCircle size={12} />Escalate</button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
-      ) : (
-        /* Cases Tab — proper table */
-        <div className="cases-view">
-          <div className="cases-list-panel">
-            {cases.length === 0 ? (
-              <div className="empty-cases"><Shield size={28} color="var(--text-muted)" /><p>No pending cases. Run the demo to generate alerts.</p></div>
-            ) : (
-              <table className="cases-table">
-                <thead>
-                  <tr>
-                    <th style={{ width: 90 }}>TX ID</th>
-                    <th>Sender</th>
-                    <th>Receiver</th>
-                    <th className="align-right">Amount</th>
-                    <th style={{ width: 100 }}>Type</th>
-                    <th className="align-right" style={{ width: 100 }}>Risk</th>
-                    <th style={{ width: 120 }}>Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {cases.map((c: any) => (
-                    <>
-                      <tr key={c.case_id} className={selectedTx?.case_id === c.case_id ? 'selected' : ''} onClick={() => setSelectedTx(selectedTx?.case_id === c.case_id ? null : { ...c, status: 'SUSPICIOUS' })}>
-                        <td className="mono" style={{ color: 'var(--accent)' }}>{c.tx_id}</td>
-                        <td>{c.sender}</td>
-                        <td className="dim">{c.receiver}</td>
-                        <td className="align-right mono">{fmtAmount(c.amount)}</td>
-                        <td><TypeBadge type={c.tx_type} /></td>
-                        <td className="align-right"><RiskCell score={c.risk_score} /></td>
-                        <td>
-                          <div style={{ display: 'flex', gap: 4 }}>
-                            <button className="action-btn action-reject" style={{ flex: 'none', padding: '3px 7px', fontSize: 10 }} onClick={e => { e.stopPropagation(); handleReview(c.case_id, 'REJECTED'); }}><XCircle size={10} />Fraud</button>
-                            <button className="action-btn action-approve" style={{ flex: 'none', padding: '3px 7px', fontSize: 10 }} onClick={e => { e.stopPropagation(); handleReview(c.case_id, 'APPROVED'); }}><CheckCircle size={10} />Clear</button>
-                            <button className="action-btn action-escalate" style={{ flex: 'none', padding: '3px 7px', fontSize: 10 }} onClick={e => { e.stopPropagation(); handleReview(c.case_id, 'ESCALATED'); }}><AlertCircle size={10} />Esc.</button>
-                          </div>
-                        </td>
-                      </tr>
-                    </>
-                  ))}
-                </tbody>
-              </table>
-            )}
-          </div>
-        </div>
-      )}
+      </div>
     </div>
   );
 }
+

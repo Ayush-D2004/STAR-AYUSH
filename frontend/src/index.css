@@ -282,11 +282,10 @@ html, body, #root {
 .action-approve  { background: var(--green-dim);  color: var(--green);  border-color: rgba(46,138,96,0.3); }
 .action-escalate { background: var(--amber-dim);  color: var(--amber);  border-color: rgba(184,122,24,0.3); }
 
-/* ── CASES VIEW ── table, not cards ── */
+/* ── CASES TABLE ── */
 .cases-view { flex: 1; display: flex; overflow: hidden; background: var(--bg-base); }
 .cases-list-panel { flex: 1; overflow-y: auto; display: flex; flex-direction: column; }
 
-/* Reuse data-table for cases too */
 .cases-table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .cases-table thead { position: sticky; top: 0; z-index: 10; background: var(--bg-surface); }
 .cases-table thead th {
@@ -295,20 +294,86 @@ html, body, #root {
   border-bottom: 1px solid var(--border-default);
 }
 .cases-table thead th.align-right { text-align: right; }
-.cases-table tbody tr { border-bottom: 1px solid var(--border-faint); transition: background 0.08s; cursor: pointer; box-shadow: inset 2px 0 0 var(--red); background: var(--red-dim); }
-.cases-table tbody tr:hover { background: rgba(196,64,64,0.15); }
-.cases-table tbody tr.selected { background: var(--accent-dim); box-shadow: inset 2px 0 0 var(--accent); }
+.cases-table tbody tr {
+  border-bottom: 1px solid var(--border-faint);
+  transition: background 0.08s; cursor: pointer;
+  box-shadow: inset 2px 0 0 var(--border-medium);
+}
+.cases-table tbody tr:hover { background: var(--bg-elevated); }
+.cases-table tbody tr.expanded {
+  background: var(--bg-elevated);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
 .cases-table tbody td { padding: 7px 14px; color: var(--text-primary); white-space: nowrap; }
 .cases-table tbody td.mono { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; }
 .cases-table tbody td.dim { color: var(--text-secondary); }
 .cases-table tbody td.align-right { text-align: right; }
 
-/* Case actions expanded row */
-.cases-action-row td { padding: 8px 14px; background: var(--bg-elevated); border-bottom: 1px solid var(--border-default); }
-.cases-action-row .case-actions { padding: 0; border: none; }
+/* ── CASE EXPAND PANEL ── */
+.case-expand-row { background: var(--bg-elevated); border-bottom: 1px solid var(--border-default) !important; }
+.case-expand-row td { padding: 0 !important; }
+.case-expand-panel {
+  display: flex; gap: 0;
+  border-top: 1px solid var(--border-default);
+  animation: row-in 0.15s ease-out;
+}
+.case-expand-meta {
+  flex: 1; padding: 14px 16px;
+  display: flex; flex-wrap: wrap; gap: 12px 32px;
+  border-right: 1px solid var(--border-default);
+}
+.expand-meta-group { display: flex; flex-direction: column; gap: 2px; min-width: 120px; }
+.expand-label {
+  font-size: 9.5px; font-weight: 600; color: var(--text-muted);
+  text-transform: uppercase; letter-spacing: 0.07em;
+}
+.expand-value { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
+.expand-value.mono { font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
+.expand-reasons { flex-basis: 100%; }
+.expand-reasons-list {
+  margin: 4px 0 0; padding-left: 14px;
+  font-size: 11px; color: var(--text-secondary); line-height: 1.7;
+}
+.case-expand-actions {
+  display: flex; flex-direction: column; gap: 6px; padding: 12px 14px;
+  background: var(--bg-surface); flex-shrink: 0; width: 200px;
+  justify-content: center;
+}
+.expand-action-btn {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
+  padding: 10px 14px; border-radius: 4px; border: 1px solid;
+  cursor: pointer; transition: filter 0.1s, transform 0.1s;
+  font-family: 'IBM Plex Sans', sans-serif; text-align: left; width: 100%;
+}
+.expand-action-btn:hover { filter: brightness(1.1); transform: translateX(2px); }
+.expand-action-btn svg { flex-shrink: 0; margin-bottom: 4px; }
+.expand-action-btn span:first-of-type { font-size: 12px; font-weight: 600; }
+.action-desc { font-size: 10px; font-weight: 400; opacity: 0.7; }
+.expand-fraud    { color: var(--red);    background: var(--red-dim);    border-color: rgba(196,64,64,0.3); }
+.expand-clear    { color: var(--green);  background: var(--green-dim);  border-color: rgba(46,138,96,0.3); }
+.expand-escalate { color: var(--amber);  background: var(--amber-dim);  border-color: rgba(184,122,24,0.3); }
 
 .empty-cases { padding: 60px 24px; text-align: center; color: var(--text-muted); }
 .empty-cases p { margin-top: 8px; font-size: 12px; }
+
+/* ── CASE GRAPH PANEL ── */
+.case-graph-container {
+  border-top: 1px solid var(--border-default);
+  background: var(--bg-base);
+  display: flex; flex-direction: column;
+}
+.case-graph-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 7px 14px;
+  background: var(--bg-surface); border-bottom: 1px solid var(--border-default);
+}
+.cycle-path-pill {
+  font-family: 'IBM Plex Mono', monospace;
+  font-size: 10px; color: var(--red);
+  background: var(--red-dim); border: 1px solid rgba(196,64,64,0.25);
+  padding: 2px 8px; border-radius: 3px;
+  max-width: 500px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
 /* ── ANIMATIONS ── */
 @keyframes row-in { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: translateY(0); } }
