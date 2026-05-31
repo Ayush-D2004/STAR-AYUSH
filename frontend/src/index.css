@@ -67,9 +67,9 @@ html, body, #root {
   flex-shrink: 0;
 }
 .header-title {
-  font-size: 13px; font-weight: 600; color: var(--text-primary); letter-spacing: 0.01em;
+  font-size: 20px; font-weight: 700; color: var(--text-primary); letter-spacing: 0.05em;
+  padding: 2px 0 0 0; line-height: 1.1;
 }
-.header-title span { color: var(--accent); }
 .header-subtitle {
   font-size: 11px; color: var(--text-muted); font-weight: 400; margin-top: 1px;
 }
@@ -270,17 +270,27 @@ html, body, #root {
 .detail-value { font-size: 12.5px; font-weight: 500; color: var(--text-primary); }
 .detail-value.mono { font-family: 'IBM Plex Mono', monospace; font-size: 12px; }
 .detail-value.risk-highlight { color: var(--red); font-weight: 700; font-size: 17px; font-family: 'IBM Plex Mono', monospace; }
-.case-actions { padding: 9px 13px; display: flex; gap: 6px; border-top: 1px solid var(--border-faint); }
+.case-actions { padding: 12px 13px; display: flex; gap: 8px; border-top: 1px solid var(--border-faint); }
 .action-btn {
-  flex: 1; padding: 6px 8px; border-radius: 3px; font-size: 11px; font-weight: 600;
-  display: flex; align-items: center; justify-content: center; gap: 4px;
-  cursor: pointer; transition: background 0.1s; border: 1px solid;
+  flex: 1; padding: 8px 12px;
+  background: transparent;
+  border: 1px solid var(--border-default);
+  border-radius: 6px;
+  font-size: 11px; font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: all 0.15s ease;
+  display: flex; align-items: center; justify-content: center; gap: 6px;
   font-family: 'IBM Plex Sans', sans-serif;
 }
-.action-btn:hover { filter: brightness(1.12); }
-.action-reject   { background: var(--red-dim);    color: var(--red);    border-color: rgba(196,64,64,0.3); }
-.action-approve  { background: var(--green-dim);  color: var(--green);  border-color: rgba(46,138,96,0.3); }
-.action-escalate { background: var(--amber-dim);  color: var(--amber);  border-color: rgba(184,122,24,0.3); }
+.action-btn:hover {
+  background: var(--bg-elevated);
+  border-color: var(--border-medium);
+  color: var(--text-primary);
+}
+.action-reject:hover  { border-color: rgba(239,68,68,0.4); color: #ef4444; }
+.action-approve:hover { border-color: rgba(16,185,129,0.4); color: #10b981; }
+.action-escalate:hover { border-color: rgba(245,158,11,0.4); color: #f59e0b; }
 
 /* ── CASES TABLE ── */
 .cases-view { flex: 1; display: flex; overflow: hidden; background: var(--bg-base); }
@@ -339,19 +349,7 @@ html, body, #root {
   background: var(--bg-surface); flex-shrink: 0; width: 200px;
   justify-content: center;
 }
-.expand-action-btn {
-  display: flex; flex-direction: column; align-items: flex-start; gap: 1px;
-  padding: 10px 14px; border-radius: 4px; border: 1px solid;
-  cursor: pointer; transition: filter 0.1s, transform 0.1s;
-  font-family: 'IBM Plex Sans', sans-serif; text-align: left; width: 100%;
-}
-.expand-action-btn:hover { filter: brightness(1.1); transform: translateX(2px); }
-.expand-action-btn svg { flex-shrink: 0; margin-bottom: 4px; }
-.expand-action-btn span:first-of-type { font-size: 12px; font-weight: 600; }
-.action-desc { font-size: 10px; font-weight: 400; opacity: 0.7; }
-.expand-fraud    { color: var(--red);    background: var(--red-dim);    border-color: rgba(196,64,64,0.3); }
-.expand-clear    { color: var(--green);  background: var(--green-dim);  border-color: rgba(46,138,96,0.3); }
-.expand-escalate { color: var(--amber);  background: var(--amber-dim);  border-color: rgba(184,122,24,0.3); }
+/* Removed unused expand-action-btn classes */
 
 .empty-cases { padding: 60px 24px; text-align: center; color: var(--text-muted); }
 .empty-cases p { margin-top: 8px; font-size: 12px; }

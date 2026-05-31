@@ -14,8 +14,8 @@ interface TxRow {
   is_fraud_gt?: boolean;
 }
 
-const API = 'http://localhost:8000';
-const WS_URL = 'ws://localhost:8000/ws/inference';
+const API = import.meta.env.VITE_BACKEND_URL || 'http://localhost:8000';
+const WS_URL = API.replace(/^http/, 'ws') + '/ws/inference';
 const NODE_COLORS: Record<string, string> = { STABLE: '#6b7280', SUSPICIOUS: '#f59e0b', CRITICAL: '#ef4444', CONFIRMED_FRAUD: '#dc2626' };
 
 function riskClass(r: number) { if (r >= 70) return 'critical'; if (r >= 50) return 'high'; if (r >= 30) return 'medium'; return 'low'; }
@@ -59,7 +59,31 @@ export default function App() {
   const [patternCount, setPatternCount] = useState(0);
   const [metrics, setMetrics] = useState({ caught: 0, missed: 0, fp: 0 });
   const [threshold, setThreshold] = useState(0.35);
-  const [focusedCase, setFocusedCase] = useState<{sender:string;receiver:string;tx_id:string;cycle_path?:string[];cycle_edges?:string[]}|null>(null);
+  const [focusedCase, setFocusedCase] = useState<{sender:string;receiver:string;tx_id:string;tx_type?:string;cycle_path?:string[];cycle_edges?:string[];relatedNodes?:string[];relatedEdges?:string[]}|null>(null);
+
+  // Build pattern-aware focus highlight from a transaction row
+  const buildFocusFromTx = useCallback((tx: TxRow, gd: GraphData) => {
+    const base = { sender: tx.sender, receiver: tx.receiver, tx_id: tx.tx_id, tx_type: tx.tx_type, cycle_path: [] as string[], cycle_edges: [] as string[], relatedNodes: [] as string[], relatedEdges: [] as string[] };
+    const resolveId = (n: string | GraphNode) => typeof n === 'string' ? n : n.id;
+    if (tx.tx_type === 'Gathering') {
+      // Fan-In: find all links targeting the hub (receiver)
+      const hubLinks = gd.links.filter(l => resolveId(l.target) === tx.receiver);
+      base.relatedNodes = [...new Set(hubLinks.map(l => resolveId(l.source)))];
+      base.relatedEdges = hubLinks.map(l => l.tx_id);
+    } else if (tx.tx_type === 'Dispersion') {
+      // Fan-Out: find all links from the source (sender)
+      const fanLinks = gd.links.filter(l => resolveId(l.source) === tx.sender);
+      base.relatedNodes = [...new Set(fanLinks.map(l => resolveId(l.target)))];
+      base.relatedEdges = fanLinks.map(l => l.tx_id);
+    } else if (tx.tx_type === 'Layering') {
+      // Pass-through chain: inbound to sender + outbound from sender
+      const inLinks = gd.links.filter(l => resolveId(l.target) === tx.sender);
+      const outLinks = gd.links.filter(l => resolveId(l.source) === tx.sender);
+      base.relatedNodes = [...new Set([...inLinks.map(l => resolveId(l.source)), ...outLinks.map(l => resolveId(l.target))])];
+      base.relatedEdges = [...inLinks.map(l => l.tx_id), ...outLinks.map(l => l.tx_id)];
+    }
+    return base;
+  }, []);
 
   const [sortCol, setSortCol] = useState<string>('');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
@@ -160,7 +184,8 @@ export default function App() {
 
     const isFocusDirect = fc && (node.id === fc.sender || node.id === fc.receiver);
     const isCycleNode = fc?.cycle_path && fc.cycle_path.includes(node.id);
-    const isDimmed = fc && !isFocusDirect && !isCycleNode;
+    const isRelated = fc?.relatedNodes && fc.relatedNodes.includes(node.id);
+    const isDimmed = fc && !isFocusDirect && !isCycleNode && !isRelated;
 
     if (isCycleNode) {
       // Pulsing red ring for cycle nodes
@@ -180,6 +205,14 @@ export default function App() {
       ctx.beginPath(); ctx.arc(node.x, node.y, size + 1, 0, 2 * Math.PI);
       ctx.fillStyle = '#2a3a6a'; ctx.fill();
       ctx.strokeStyle = '#4a80f0'; ctx.lineWidth = 2; ctx.stroke();
+    } else if (isRelated) {
+      // Amber glow for hub constellation nodes (Gathering/Dispersion/Layering)
+      const g = ctx.createRadialGradient(node.x, node.y, size, node.x, node.y, size * 2.5);
+      g.addColorStop(0, 'rgba(251,191,36,0.3)'); g.addColorStop(1, 'rgba(251,191,36,0)');
+      ctx.beginPath(); ctx.arc(node.x, node.y, size * 2.5, 0, 2 * Math.PI); ctx.fillStyle = g; ctx.fill();
+      ctx.beginPath(); ctx.arc(node.x, node.y, size + 0.5, 0, 2 * Math.PI);
+      ctx.fillStyle = '#92600a'; ctx.fill();
+      ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 1.5; ctx.stroke();
     } else {
       // Normal node (dimmed if a case is focused)
       if (!isDimmed && node.is_fraud) {
@@ -193,11 +226,11 @@ export default function App() {
     }
 
     // Labels
-    const showLabel = isFocusDirect || isCycleNode || globalScale > 2 || (node.is_fraud && globalScale > 1.2);
+    const showLabel = isFocusDirect || isCycleNode || isRelated || globalScale > 2 || (node.is_fraud && globalScale > 1.2);
     if (showLabel) {
       ctx.font = `${(isFocusDirect || isCycleNode) ? '600' : '400'} ${Math.max(10 / globalScale, 3)}px 'IBM Plex Sans'`;
       ctx.textAlign = 'center'; ctx.textBaseline = 'top';
-      ctx.fillStyle = isCycleNode ? '#ef4444' : isFocusDirect ? '#60a5fa' : isDimmed ? 'rgba(156,163,175,0.3)' : '#9ca3af';
+      ctx.fillStyle = isCycleNode ? '#ef4444' : isFocusDirect ? '#60a5fa' : isRelated ? '#fbbf24' : isDimmed ? 'rgba(156,163,175,0.3)' : '#9ca3af';
       ctx.fillText(node.id, node.x, node.y + size + 2);
     }
   }, []);
@@ -228,10 +261,9 @@ export default function App() {
       {/* Header */}
       <header className="app-header">
         <div className="header-left">
-          <div className="header-logo"><Shield size={16} color="#fff" /></div>
           <div>
-            <div className="header-title">FCCI <span>TGNN</span></div>
-            <div className="header-subtitle">Real-Time AML Detection Â· Neo4j Aura</div>
+            <div className="header-title">STAR</div>
+            <div className="header-subtitle">Real-Time AML Detection · Neo4j Aura</div>
           </div>
         </div>
         <nav className="header-nav">
@@ -285,7 +317,7 @@ export default function App() {
             <div className={`stat-value ${cases.length > 0 ? 'v-amber' : ''}`}>{cases.length}</div>
           </div>
         </div>
-        <div className="stat-card" style={{ border: '1px dashed var(--accent)', background: 'rgba(99, 102, 241, 0.05)', minWidth: 200 }}>
+        <div className="stat-card" style={{ border: '1px dashed var(--accent)', background: 'rgba(99, 102, 241, 0.05)', minWidth: 280, display: 'flex', flexDirection: 'row', gap: 16 }}>
           <div className="stat-body" style={{ flex: 1 }}>
             <div className="stat-label" style={{ color: 'var(--accent)' }}>Dev Tracker (Ground Truth)</div>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 6, fontSize: 11, fontWeight: 500 }}>
@@ -294,19 +326,16 @@ export default function App() {
               <div><span style={{ color: 'var(--text-muted)' }}>FP:</span> <span style={{ color: '#f59e0b' }}>{metrics.fp}</span></div>
             </div>
           </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, justifyContent: 'center', borderLeft: '1px solid rgba(99, 102, 241, 0.2)', paddingLeft: 16 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>Thresh: {threshold.toFixed(2)}</span>
+              <input type="range" min="0.10" max="0.90" step="0.01" value={threshold} onChange={e => setThreshold(parseFloat(e.target.value))} style={{ width: 80 }} />
+            </div>
+            <button onClick={runDemo} disabled={!isLoaded || isRunning} style={{ background: 'var(--accent)', color: '#fff', border: 'none', padding: '4px 8px', borderRadius: 4, cursor: isRunning ? 'not-allowed' : 'pointer', fontSize: 10, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+              <RefreshCw size={10} style={{ marginRight: 4 }} /> {isRunning ? 'Running...' : 'Restart Demo'}
+            </button>
+          </div>
         </div>
-      </div>
-
-      {/* Dev Controls - Isolated */}
-      <div style={{ position: 'fixed', bottom: 20, right: 20, background: '#1e1e2d', border: '1px dashed var(--accent)', padding: 16, borderRadius: 8, zIndex: 999, display: 'flex', flexDirection: 'column', gap: 12, boxShadow: '0 4px 12px rgba(0,0,0,0.5)' }}>
-        <div style={{ fontSize: 12, color: 'var(--accent)', fontWeight: 600 }}>ðŸ›  Dev Controls</div>
-        <div>
-          <div style={{ fontSize: 11, color: '#a0a0b0', marginBottom: 4 }}>GNN Threshold: {threshold.toFixed(2)}</div>
-          <input type="range" min="0.10" max="0.90" step="0.01" value={threshold} onChange={e => setThreshold(parseFloat(e.target.value))} style={{ width: 150 }} />
-        </div>
-        <button onClick={runDemo} disabled={!isLoaded || isRunning} style={{ background: 'var(--accent)', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: 4, cursor: isRunning ? 'not-allowed' : 'pointer', fontSize: 12, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-          <RefreshCw size={12} style={{ marginRight: 6 }} /> {isRunning ? 'Running...' : 'Restart Demo'}
-        </button>
       </div>
 
       {/* Body â€” unified 60/40 layout */}
@@ -350,7 +379,11 @@ export default function App() {
                   </thead>
                   <tbody ref={tableBodyRef}>
                     {filteredTx.map((t, i) => (
-                      <tr key={t.tx_id} className={`${t.status !== 'NORMAL' ? 'row-alert' : ''} ${t.isNew ? 'row-new' : ''} ${selectedTx?.tx_id === t.tx_id ? 'selected' : ''}`} onClick={() => setSelectedTx(t.status !== 'NORMAL' ? t : null)}>
+                      <tr key={t.tx_id} className={`${t.status !== 'NORMAL' ? 'row-alert' : ''} ${t.isNew ? 'row-new' : ''} ${selectedTx?.tx_id === t.tx_id ? 'selected' : ''}`} onClick={() => {
+                        if (selectedTx?.tx_id === t.tx_id) { setSelectedTx(null); setFocusedCase(null); return; }
+                        setSelectedTx(t.status !== 'NORMAL' ? t : { ...t, case_id: undefined });
+                        setFocusedCase(buildFocusFromTx(t, graphData));
+                      }}>
                         <td className="align-center text-muted" style={{ fontSize: 11 }}>{i + 1}</td>
                         <td className="mono" style={{ color: 'var(--accent)' }}>{t.tx_id}</td>
                         <td style={{ maxWidth: 130 }}>{t.sender}</td>
@@ -398,7 +431,8 @@ export default function App() {
                               setFocusedCase(null);
                               setSelectedTx(null);
                             } else {
-                              setFocusedCase({ sender: c.sender, receiver: c.receiver, tx_id: c.tx_id, cycle_path: c.cycle_path || [], cycle_edges: c.cycle_edges || [] });
+                              const base = buildFocusFromTx(c, graphData);
+                              setFocusedCase({ ...base, cycle_path: c.cycle_path || [], cycle_edges: c.cycle_edges || [] });
                               setSelectedTx({ ...c, status: 'SUSPICIOUS' });
                             }
                           }}
@@ -447,8 +481,10 @@ export default function App() {
                   const fc = focusedCase;
                   if (fc) {
                     const ceSet = new Set(fc.cycle_edges || []);
-                    if (ceSet.has(l.tx_id)) return 'rgba(239,68,68,0.9)'; // Brighter red
-                    if (l.tx_id === fc.tx_id) return 'rgba(96,165,250,0.9)'; // Brighter blue
+                    const reSet = new Set(fc.relatedEdges || []);
+                    if (ceSet.has(l.tx_id)) return 'rgba(239,68,68,0.9)';
+                    if (reSet.has(l.tx_id)) return 'rgba(251,191,36,0.85)';
+                    if (l.tx_id === fc.tx_id) return 'rgba(96,165,250,0.9)';
                     return 'rgba(255,255,255,0.04)';
                   }
                   return l.is_alert ? 'rgba(239,68,68,0.75)' : 'rgba(255,255,255,0.2)';
@@ -457,7 +493,9 @@ export default function App() {
                   const fc = focusedCase;
                   if (fc) {
                     const ceSet = new Set(fc.cycle_edges || []);
+                    const reSet = new Set(fc.relatedEdges || []);
                     if (ceSet.has(l.tx_id)) return 2.5;
+                    if (reSet.has(l.tx_id)) return 2;
                     if (l.tx_id === fc.tx_id) return 2;
                     return 0.3;
                   }
@@ -467,13 +505,23 @@ export default function App() {
                   const fc = focusedCase;
                   if (fc) {
                     const ceSet = new Set(fc.cycle_edges || []);
+                    const reSet = new Set(fc.relatedEdges || []);
                     if (ceSet.has(l.tx_id)) return 3;
+                    if (reSet.has(l.tx_id)) return 2;
                     if (l.tx_id === fc.tx_id) return 2;
                     return 0;
                   }
                   return l.is_alert ? 2 : 0;
                 }}
-                linkDirectionalParticleWidth={2} linkDirectionalParticleSpeed={0.004} linkDirectionalParticleColor={() => '#c44040'}
+                linkDirectionalParticleWidth={2} linkDirectionalParticleSpeed={0.004}
+                linkDirectionalParticleColor={(l: any) => {
+                  const fc = focusedCase;
+                  if (fc) {
+                    const reSet = new Set(fc.relatedEdges || []);
+                    if (reSet.has(l.tx_id)) return '#fbbf24';
+                  }
+                  return '#ef4444';
+                }}
                 d3VelocityDecay={0.8} d3AlphaDecay={0.05}
               />
             )}
@@ -493,8 +541,9 @@ export default function App() {
                 <div className="detail-item"><div className="detail-label">Sender</div><div className="detail-value">{selectedTx.sender}</div></div>
                 <div className="detail-item"><div className="detail-label">Receiver</div><div className="detail-value">{selectedTx.receiver}</div></div>
                 <div className="detail-item"><div className="detail-label">Amount</div><div className="detail-value mono">{fmtAmount(selectedTx.amount)}</div></div>
-                <div className="detail-item"><div className="detail-label">Currency</div><div className="detail-value mono">{selectedTx.currency}</div></div>
-                <div className="detail-item"><div className="detail-label">Format</div><div className="detail-value">{selectedTx.payment_format}</div></div>
+                <div className="detail-item"><div className="detail-label">Currency</div><div className="detail-value mono">{selectedTx.currency || 'N/A'}</div></div>
+                <div className="detail-item"><div className="detail-label">Format</div><div className="detail-value">{selectedTx.payment_format || 'N/A'}</div></div>
+                <div className="detail-item"><div className="detail-label">Timestamp</div><div className="detail-value mono">{selectedTx.timestamp ? new Date(selectedTx.timestamp * 1000).toLocaleString() : 'N/A'}</div></div>
                 <div className="detail-item"><div className="detail-label">TGNN Risk</div><div className="detail-value risk-highlight">{selectedTx.risk_score.toFixed(1)}%</div></div>
                 {selectedTx.reasons && selectedTx.reasons.length > 0 && (
                   <div className="detail-item" style={{ flexDirection: 'column', alignItems: 'flex-start', marginTop: 12 }}>
