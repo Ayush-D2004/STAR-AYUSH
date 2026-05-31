@@ -9,28 +9,30 @@
 
 ## 🚀 Overview
 
-The **Spatial Temporal Automated Risk (STAR)** system is an advanced Anti-Money Laundering (AML) platform bridging the gap between cutting-edge Graph Machine Learning research and production-ready real-time infrastructure.
+The **Spatial Temporal Automated Risk (STAR)** system is a production-grade Anti-Money Laundering (AML) platform bridging the gap between cutting-edge Graph Machine Learning research and real-time infrastructure.
 
-By integrating **Temporal Graph Neural Networks (TGNNs)** with **Neo4j Aura** cloud databases, STAR automatically flags complex typologies—ranging from rapid layering to circular fund routing—by evaluating the contextual "subgraph" of every transaction in real time.
+Our system uses a **Hybrid AML Architecture**:
+* **Layer 1: Explainability Rule Engine** (Deterministic evaluation of structural typologies like Dispersion/Gathering)
+* **Layer 2: Temporal Graph Neural Network (TGNN)** (Probabilistic scoring via PyTorch GATe model)
+* **Layer 3: Score Fusion** (Adaptive thresholding weighing deterministic rules vs probabilistic graph attention)
 
-This repository contains both the **Model Training Pipeline** used to train the TGNN on the IBM AML dataset, and the **Real-Time Inference App** built to simulate live production traffic.
+By integrating these layers with **Neo4j Aura** cloud databases, STAR evaluates the contextual "subgraph" of every transaction in real-time to detect complex fraud typologies.
 
 ## 🏗️ Repository Architecture
 
 1. **`/model` (TGNN Training Pipeline)**
-   Contains the complete PyTorch Geometric (PyG) pipeline used to train our AI model. 
-   - **`training.py` & `models.py`:** Implements the Hybrid Temporal GAT (GATe) architecture, utilizing both spatial message passing and temporal transaction features (time-deltas, ports).
-   - **`data_loading.py`:** Handles ingestion and graph batching of the IBM AML Synthetic dataset.
-   - **`checkpoint_tgnn_gat_v2.tar`:** The production-ready pre-trained weights yielding high ROC-AUC on fraud detection.
+   Contains the complete PyTorch Geometric (PyG) pipeline used to train our AI model on the IBM AML dataset. 
+   - **`training.py` & `models.py`:** Implements the Temporal GAT (GATe) architecture, utilizing both spatial message passing and temporal transaction features.
+   - **`extract_baseline.py`:** Extracts precise normalization statistics directly from the training dataset.
 
 2. **`/backend` (Real-Time Inference Server)**
    A FastAPI application simulating a high-throughput transaction stream.
-   - **k-hop Subgraph Extraction:** For every transaction, the backend executes a Cypher query against Neo4j Aura to extract a 2-hop neighborhood, dynamically constructing localized PyG tensors on the fly.
-   - **Human-In-The-Loop (HITL) Queue:** Instead of auto-resolving, transactions flagged with >50% fraud probability are persisted to Neo4j as `:Alert` nodes, awaiting analyst review.
-   - **`demo_server.py`:** The primary orchestrator handling WebSockets, Neo4j connections, and live PyTorch inference.
+   - **`checkpoint_gat_medium_hi.tar`:** The production-ready pre-trained weights (trained on Medium_HI dataset using H200 instances).
+   - **k-hop Subgraph Extraction:** Executes Neo4j Cypher queries to extract multi-hop neighborhoods for structural feature analysis.
+   - **`demo_server.py`:** The primary orchestrator handling WebSockets, the Hybrid Rule+GNN logic (35% risk threshold), and live PyTorch inference.
 
 3. **`/frontend` (Investigator Dashboard)**
-   A React/Vite/TypeScript frontend rendering a high-performance force-directed graph UI (via `react-force-graph-2d`). 
+   A modern React/Vite/TypeScript frontend rendering a high-performance force-directed graph UI (via `react-force-graph-2d`). 
    - Live stream visualization of transactions and embedded fraud typologies.
    - Integrated Case Management queue to review and escalate fraud alerts directly connected to the backend.
 
@@ -52,8 +54,8 @@ cd backend
 # Create and activate environment
 uv venv .venv
 .venv/Scripts/activate # Windows
-# Install dependencies
-uv pip install -r requirements.txt 
+# Install CPU-optimized deployment dependencies
+uv pip install -r requirements-deploy.txt 
 
 # Launch the FastAPI orchestrator
 python demo_server.py
@@ -69,14 +71,9 @@ npm run dev
 
 ---
 
-## 🧪 Model Training
+## ☁️ Cloud Deployment
 
-If you wish to retrain or fine-tune the model on cloud hardware (e.g., A100 instances):
-```bash
-cd model
-python training.py --dataset Small_LI --epochs 100 --batch_size 256
-```
-*Note: The model utilizes a custom Focal Loss implementation to heavily penalize false negatives on the highly imbalanced (1:1000) fraud dataset.*
+The repository is pre-configured for containerized cloud deployment (DigitalOcean, Google Cloud Run, etc.). The `backend/Dockerfile` and `app.yaml` are optimized to use CPU-only PyTorch builds via `requirements-deploy.txt` to minimize image size (~300MB).
 
 ---
 
