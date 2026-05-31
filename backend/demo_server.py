@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from contextlib import asynccontextmanager
 
 import torch
 import torch.nn as nn
@@ -21,7 +22,7 @@ import torch.nn.functional as F
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from neo4j import GraphDatabase
+from neo4j import AsyncGraphDatabase
 import uvicorn
 from torch_geometric.nn import GATConv, BatchNorm, Linear
 
@@ -151,7 +152,44 @@ def global_z_norm(data, mean, std):
 
 # ── App Setup ────────────────────────────────────────────────────────────
 
-app = FastAPI(title="FCCI Hybrid AML Detection API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    load_scenario()
+    load_model()
+    precompute_gnn_scores()
+
+    global driver
+    print("Connecting to Neo4j Aura...")
+    driver = AsyncGraphDatabase.driver(
+        NEO4J_URI,
+        auth=(NEO4J_USER, NEO4J_PWD),
+        max_connection_lifetime=200,
+        keep_alive=True
+    )
+    await driver.verify_connectivity()
+
+    # Wipe DB and insert entities (only active ones)
+    active_nodes = set()
+    for tx in SCENARIO["transactions"]:
+        active_nodes.add(tx.sender_idx)
+        active_nodes.add(tx.receiver_idx)
+
+    async with driver.session() as session:
+        print("Wiping Neo4j Database...")
+        await session.run("MATCH (n) DETACH DELETE n")
+        print(f"Inserting {len(active_nodes)} Active Entities...")
+        for idx in sorted(active_nodes):
+            name = SCENARIO["entity_names"][idx]
+            await session.run("CREATE (:Person {id: $name, status: 'STABLE'})", name=name)
+
+    yield
+
+    # Shutdown
+    await driver.close()
+
+
+app = FastAPI(title="FCCI Hybrid AML Detection API", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"]
 )
@@ -196,7 +234,7 @@ def load_scenario():
     global SCENARIO, GRAPH_JSON, PYG_TENSORS
     global GLOBAL_X_MEAN, GLOBAL_X_STD, GLOBAL_EDGE_MEAN, GLOBAL_EDGE_STD
 
-    dataset_file = os.environ.get("DATASET_CSV", "demo_subset_small_hi.csv")
+    dataset_file = os.environ.get("DATASET_CSV", "demo_subset_small_li.csv")
     print(f"Loading demo data from {dataset_file}...")
     SCENARIO = build_demo_scenario(dataset_file)
     GRAPH_JSON = build_graph_json(SCENARIO)
@@ -266,42 +304,6 @@ def precompute_gnn_scores():
     print(f"{'='*70}\n")
 
 
-@app.on_event("startup")
-def startup():
-    load_scenario()
-    load_model()
-    precompute_gnn_scores()
-
-    global driver
-    print("Connecting to Neo4j Aura...")
-    driver = GraphDatabase.driver(
-        NEO4J_URI,
-        auth=(NEO4J_USER, NEO4J_PWD),
-        max_connection_lifetime=200,
-        keep_alive=True
-    )
-    driver.verify_connectivity()
-
-    # Wipe DB and insert entities (only active ones)
-    active_nodes = set()
-    for tx in SCENARIO["transactions"]:
-        active_nodes.add(tx.sender_idx)
-        active_nodes.add(tx.receiver_idx)
-
-    with driver.session() as session:
-        print("Wiping Neo4j Database...")
-        session.run("MATCH (n) DETACH DELETE n")
-        print(f"Inserting {len(active_nodes)} Active Entities...")
-        for idx in sorted(active_nodes):
-            name = SCENARIO["entity_names"][idx]
-            session.run("CREATE (:Person {id: $name, status: 'STABLE'})", name=name)
-
-
-@app.on_event("shutdown")
-def shutdown():
-    driver.close()
-
-
 # ── REST Endpoints ───────────────────────────────────────────────────────
 
 @app.get("/api/graph")
@@ -319,9 +321,9 @@ def get_scenario_info():
     }
 
 @app.get("/api/cases")
-def get_cases():
-    with driver.session() as session:
-        res = session.run("""
+async def get_cases():
+    async with driver.session() as session:
+        res = await session.run("""
             MATCH (a:Alert {status: 'PENDING_REVIEW'})-[:FLAGGED_BY]->(s:Person)
             MATCH (s)-[t:TRANSACT {tx_id: a.tx_id}]->(rec:Person)
             RETURN a.id AS case_id, a.tx_id AS tx_id, s.id AS sender, rec.id AS receiver,
@@ -333,7 +335,7 @@ def get_cases():
         """)
         
         cases = []
-        for record in res:
+        async for record in res:
             d = dict(record)
             d["cycle_path"] = json.loads(d["cycle_path_json"] or "[]")
             d["cycle_edges"] = json.loads(d["cycle_edges_json"] or "[]")
@@ -343,17 +345,18 @@ def get_cases():
         return cases
 
 @app.get("/api/cases/{case_id}/subgraph")
-def get_case_subgraph(case_id: str):
-    with driver.session() as session:
+async def get_case_subgraph(case_id: str):
+    async with driver.session() as session:
         # Get alert metadata
-        alert = session.run("""
+        res = await session.run("""
             MATCH (a:Alert {id: $case_id})-[:FLAGGED_BY]->(s:Person)
             MATCH (s)-[t:TRANSACT {tx_id: a.tx_id}]->(r:Person)
             RETURN s.id AS sender, r.id AS receiver,
                    a.tx_type AS pattern_type, a.tx_id AS tx_id,
                    a.cycle_path AS cycle_path_json,
                    a.cycle_edges AS cycle_edges_json
-        """, case_id=case_id).single()
+        """, case_id=case_id)
+        alert = await res.single()
         
         if not alert:
             return {"nodes": [], "links": [], "cycle_path": [], "pattern_type": "Normal"}
@@ -367,8 +370,8 @@ def get_case_subgraph(case_id: str):
         node_ids = set()
         node_statuses = {}
 
-        def collect_rows(result):
-            for row in result:
+        async def collect_rows(result):
+            async for row in result:
                 links.append({
                     "source": row["source"], "target": row["target"],
                     "tx_id": row["tx_id"], "amount": row["amount"],
@@ -381,7 +384,7 @@ def get_case_subgraph(case_id: str):
 
         if pattern_type == "Circular" and cycle_path:
             # ── CIRCULAR: return ONLY the cycle path nodes + their connecting edges ──
-            result = session.run("""
+            result = await session.run("""
                 UNWIND $cycle_nodes AS nid
                 MATCH (n:Person {id: nid})
                 WITH collect(DISTINCT n) AS nodes
@@ -395,12 +398,12 @@ def get_case_subgraph(case_id: str):
                     rel.tx_id AS tx_id, rel.amount AS amount,
                     rel.review_status AS review_status
             """, cycle_nodes=cycle_path)
-            collect_rows(result)
+            await collect_rows(result)
 
         elif pattern_type in ("Dispersion", "Gathering"):
             # ── FAN PATTERN: return the hub + its 1-hop direct connections ──
             hub = sender if pattern_type == "Dispersion" else receiver
-            result = session.run("""
+            result = await session.run("""
                 MATCH (hub:Person {id: $hub})-[rel:TRANSACT]-(neighbor:Person)
                 RETURN 
                     startNode(rel).id AS source, endNode(rel).id AS target,
@@ -408,11 +411,11 @@ def get_case_subgraph(case_id: str):
                     rel.tx_id AS tx_id, rel.amount AS amount,
                     rel.review_status AS review_status
             """, hub=hub)
-            collect_rows(result)
+            await collect_rows(result)
 
         else:
             # ── FALLBACK: tight 1-hop ego-network around sender+receiver ──
-            result = session.run("""
+            result = await session.run("""
                 MATCH (center:Person) WHERE center.id IN [$sender, $receiver]
                 MATCH (center)-[rel:TRANSACT]-(neighbor:Person)
                 RETURN 
@@ -421,7 +424,7 @@ def get_case_subgraph(case_id: str):
                     rel.tx_id AS tx_id, rel.amount AS amount,
                     rel.review_status AS review_status
             """, sender=sender, receiver=receiver)
-            collect_rows(result)
+            await collect_rows(result)
 
         nodes = [{"id": nid, "status": node_statuses.get(nid, "STABLE")} 
                  for nid in node_ids]
@@ -435,10 +438,10 @@ def get_case_subgraph(case_id: str):
         }
 
 @app.post("/api/cases/{case_id}/review")
-def review_case(case_id: str, payload: dict):
+async def review_case(case_id: str, payload: dict):
     decision = payload.get("decision", "APPROVED")
-    with driver.session() as session:
-        session.run("""
+    async with driver.session() as session:
+        await session.run("""
             MATCH (a:Alert {id: $case_id})-[:FLAGGED_BY]->(s:Person)
             MATCH (s)-[t:TRANSACT {tx_id: a.tx_id}]->(rec:Person)
             SET a.status = $decision, t.review_status = $decision
@@ -459,10 +462,10 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
     await websocket.accept()
 
     # Clean Neo4j state to allow refreshing/re-running the inference cleanly
-    with driver.session() as session:
-        session.run("MATCH ()-[t:TRANSACT]->() DELETE t")
-        session.run("MATCH (a:Alert) DETACH DELETE a")
-        session.run("MATCH (n:Person) SET n.status = 'STABLE'")
+    async with driver.session() as session:
+        await session.run("MATCH ()-[t:TRANSACT]->() DELETE t")
+        await session.run("MATCH (a:Alert) DETACH DELETE a")
+        await session.run("MATCH (n:Person) SET n.status = 'STABLE'")
 
     txs = SCENARIO["transactions"]
     names = SCENARIO["entity_names"]
@@ -489,8 +492,8 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
         receiver_name = names[tx.receiver_idx]
 
         # Write transaction to Neo4j
-        with driver.session() as session:
-            session.run("""
+        async with driver.session() as session:
+            await session.run("""
                 MATCH (s:Person {id: $s_id})
                 MATCH (r:Person {id: $r_id})
                 CREATE (s)-[:TRANSACT {
@@ -526,10 +529,10 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
         cycle_path = []
         cycle_edges = []
         if is_alert:
-            with driver.session() as session:
+            async with driver.session() as session:
                 # 4-hop structural loop. Temporal 7-day window handled via timestamp parsing.
                 # Since transaction 's->r' was just added above, we look for a path from 'r' to 's' within 3 hops.
-                result = session.run("""
+                result = await session.run("""
                     MATCH path = (r:Person {id: $r_id})-[:TRANSACT*1..3]->(s:Person {id: $s_id})
                     WHERE $r_id <> $s_id
                       AND ALL(n IN nodes(path)[1..-1] WHERE n.id <> $r_id AND n.id <> $s_id)
@@ -539,7 +542,7 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
                         length(path)                         AS cycle_len
                     LIMIT 1
                 """, r_id=receiver_name, s_id=sender_name)
-                record = result.single()
+                record = await result.single()
                 if record is not None:
                     cycle_path = [sender_name] + record["cycle_nodes"]
                     cycle_edges = record["cycle_edges"] + [tx_id]
@@ -579,8 +582,8 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
 
         if is_alert:
             case_id = f"CASE_{tx_id}"
-            with driver.session() as session:
-                session.run("""
+            async with driver.session() as session:
+                await session.run("""
                     MATCH (s:Person {id: $s_id})
                     MATCH (s)-[t:TRANSACT {tx_id: $tx_id}]->()
                     SET s.status = 'SUSPICIOUS', t.review_status = 'PENDING_REVIEW'
@@ -635,3 +638,4 @@ async def websocket_inference(websocket: WebSocket, threshold: float = 0.35):
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
